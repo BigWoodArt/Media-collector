@@ -96,6 +96,7 @@ class CollectorApp(tk.Tk):
         self._suggest_token = 0
         self._suggest_q = queue.Queue()
         self._update_q = queue.Queue()
+        self._apply_q = queue.Queue()
         self._check_q = queue.Queue()
         self._check_stop = None
         self._big_photo = None
@@ -114,8 +115,46 @@ class CollectorApp(tk.Tk):
             self._update_q.put(newer)
 
     def _show_update(self, version):
-        self.update_lbl.config(text=f"Update available: v{version}  (click to open GitHub)")
+        self._pending_update = version
+        self.update_lbl.config(text=f"Update available: v{version}  (click to install)")
         self.update_lbl.pack(side="left", padx=(14, 0))
+
+    def _install_update(self, _e=None):
+        version = getattr(self, "_pending_update", None)
+        if not version or getattr(self, "_updating", False):
+            return
+        if not messagebox.askyesno("Update Media Collector",
+                                   f"Install v{version} now?\n\nThe program downloads the new version from GitHub, "
+                                   "closes and starts again.\nYour settings, collections and logins are kept.",
+                                   parent=self):
+            return
+        self._updating = True
+        self.update_lbl.config(text=f"Downloading v{version}...", cursor="watch")
+        threading.Thread(target=self._prepare_update, daemon=True).start()
+
+    def _prepare_update(self):
+        try:
+            zip_path = updates.download_zip(updates.UPDATE_DIR / "update.zip")
+            prefix, version = updates.read_package(zip_path, settings.APP_VERSION)
+            staging = updates.stage(zip_path, prefix, updates.UPDATE_DIR / "staging")
+            self._apply_q.put(("ok", str(staging), version))
+        except Exception as ex:
+            self._apply_q.put(("error", str(ex), None))
+
+    def _finish_update(self, result):
+        kind, text, version = result
+        self._updating = False
+        if kind == "ok":
+            try:
+                updates.start_helper(text)
+            except OSError as ex:
+                messagebox.showerror("Update", f"Could not start the update: {ex}", parent=self)
+                return
+            self.destroy()
+            return
+        self.update_lbl.config(text=f"Update failed: {text}", cursor="hand2")
+        messagebox.showerror("Update", f"The update did not install.\n\n{text}\n\nThe program is unchanged.",
+                             parent=self)
 
     # ================================================================ layout
     def _build(self):
@@ -149,7 +188,7 @@ class CollectorApp(tk.Tk):
         self.status = ttk.Label(row, text="Ready.", style="Window.Muted.TLabel")
         self.status.pack(side="left")
         self.update_lbl = ttk.Label(row, text="", style="Window.TLabel", foreground=theme.LIGHT_VIOLET, cursor="hand2")
-        self.update_lbl.bind("<Button-1>", lambda e: webbrowser.open(updates.PAGE_URL))
+        self.update_lbl.bind("<Button-1>", self._install_update)
         # red flashing dot + note while a site's own rate limit makes us wait (so it's clear it isn't the program)
         self.wait_lbl = ttk.Label(row, text="", style="Window.TLabel", foreground=theme.CRIMSON)
         self.wait_dot = tk.Canvas(row, width=14, height=14, bg=theme.WINDOW_BG, highlightthickness=0)
@@ -999,6 +1038,10 @@ class CollectorApp(tk.Tk):
             pass
         try:
             self._show_update(self._update_q.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            self._finish_update(self._apply_q.get_nowait())
         except queue.Empty:
             pass
         try:

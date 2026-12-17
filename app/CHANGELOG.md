@@ -1,6 +1,7 @@
 # Changelog
 
 ## v0.1.13
+- **Install updates:** when GitHub has a newer version, the footer says "Update available" and clicking it asks to install. The new version is downloaded from GitHub, checked, and copied over the program, then the program restarts. Settings, collections, logins and logs are kept; the old files go to `app/.update/backup`. Details in `app/update_log.txt`.
 - **Find sizes for the new sites:** EliteBabes shows the site's real total (tag count, or the word-search total); Pictoa shows a rough size (`~`, albums per page x page count); PornGIF shows the results on its page; Pornhub shows the first page as an at-least figure (`30+`) because the site publishes no total.
 - **New sites** (ported from Autoedgeware; first written by PerStrateg): Pictoa, EliteBabes, PornGIF, Pornhub Photos and Pornhub GIFs. All are in the picker and in Find. Pornhub GIFs over 100 MB are skipped; big files download in ranged pieces (`sources/http_bytes.py`).
 - **Luscious** (new, `sources/luscious_source.py`): words search albums and take up to 10 pictures from each; an album address or `album:123` takes the whole album. Orders: Trending, Newest, Top rated, Best match. Full originals, animations as mp4, no login. The picture request was first worked out by PerStrateg in the DefeatAds extension.

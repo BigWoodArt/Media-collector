@@ -11,3 +11,7 @@ app/*_probe.txt
 app/page_dump*.txt
 collections/*
 !collections/.gitkeep
+
+# update downloads and the update log
+app/.update/
+app/update_log.txt
