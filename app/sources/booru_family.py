@@ -250,7 +250,10 @@ class BooruFamilySource(Source):
             return self._html_posts(tags)
 
     def _explain(self, ex, hint=True):
-        if hint and self.api_key_helps and not self.api_key:
+        if hint and self.api_key_helps and getattr(self, "cred_problem", ""):
+            hint = ("; " + self.cred_problem + ". In Options > Rule34 enter the API key and the numeric User ID "
+                    "(rule34.xxx > Account > Options > API Access) in separate fields")
+        elif hint and self.api_key_helps and not self.api_key:
             hint = "; Rule34 now requires an API key + user ID for its API; if the website fallback shows a CAPTCHA, pass it in a browser or add those credentials in Options"
         else:
             hint = ""

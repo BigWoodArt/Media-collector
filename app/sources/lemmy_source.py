@@ -12,7 +12,7 @@ class LemmySource(JsonBoardSource):
     account. 'instance' is the default home instance for bare community names."""
     id, label = "lemmy", "Lemmy"
     category = "Communities"
-    check_query = "cats"
+    check_query = "memes"
     prefix = "lm_"
     page_size = 40
     min_interval = 1.5

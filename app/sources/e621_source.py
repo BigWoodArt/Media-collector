@@ -33,13 +33,17 @@ class E621Source(JsonBoardSource):
         if isinstance(data, dict) and data.get("success") is False:
             raise ApiError(data.get("message") or data.get("reason") or "the API reported an error")
         posts = []
-        for p in (data.get("posts") if isinstance(data, dict) else data) or []:
-            url = (p.get("file") or {}).get("url")
+        # The site now answers with a bare list, "files": {"original": {...}} and a flat tag list; the old
+        # {"posts": [{"file": ..., "tags": {group: [...]}}]} shape is still read.
+        listed = (data.get("posts") if isinstance(data, dict) else data) or []
+        for p in listed:
+            url = ((p.get("files") or {}).get("original") or {}).get("url") or (p.get("file") or {}).get("url")
             if not url:           # hidden by the site's global blacklist or needs a login
                 continue
-            tags = [t for group in (p.get("tags") or {}).values() for t in group]
+            tg = p.get("tags") or []
+            tags = [t for group in tg.values() for t in group] if isinstance(tg, dict) else list(tg)
             posts.append({"id": p["id"], "url": url, "tags": tags})
-        raw_count = len(data.get("posts") or []) if isinstance(data, dict) else 0
+        raw_count = len(listed)
         return posts, (page + 1 if raw_count >= self.page_size else None)
 
     @classmethod

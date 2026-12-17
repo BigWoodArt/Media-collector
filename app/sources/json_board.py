@@ -96,6 +96,16 @@ class JsonBoardSource(Source):
         except Exception:
             return None
 
+    @classmethod
+    def _suggest_get(cls, url, headers=None):
+        """Helper for suggest(): fetch a page, return (text, response headers) or (None, {}) on any failure."""
+        try:
+            req = urllib.request.Request(url, headers=headers or {"User-Agent": cls.user_agent})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return r.read().decode("utf-8", "replace"), dict(r.headers.items())
+        except Exception:
+            return None, {}
+
     @staticmethod
     def _explain(ex):
         if isinstance(ex, urllib.error.HTTPError):
@@ -173,7 +183,7 @@ class JsonBoardSource(Source):
                     log(f"   -> media probe failed for {pid}", "warning")
                     continue
                 try:
-                    content = self._open(url, headers=self._download_headers(), timeout=40)
+                    content = self._download_bytes(url, log)
                 except Exception as ex:
                     log(f"   -> failed to fetch {pid}: {self._explain(ex)}", "warning")
                     continue
@@ -219,6 +229,10 @@ class JsonBoardSource(Source):
     def _resolve_url(self, post, log):
         """Hook: the file URL for a post (default: the one the listing gave). Return None to skip the post."""
         return post.get("url")
+
+    def _download_bytes(self, url, log=None):
+        """Hook: fetch media bytes (subclasses may use ranged GET for huge CDN files)."""
+        return self._open(url, headers=self._download_headers(), timeout=40)
 
     def _download_headers(self):
         return {"User-Agent": self.user_agent, "Referer": (self.base_url or "") + "/"}

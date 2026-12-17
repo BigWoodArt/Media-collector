@@ -1,4 +1,5 @@
-"""Reddit via RSS (no API key); v.redd.it audio is merged with ffmpeg."""
+"""Reddit through the public Arctic Shift archive (Reddit ended its RSS feeds on 2026-11-13); v.redd.it audio is
+merged with ffmpeg. The old RSS route stays as a fallback."""
 import os
 import re
 import json
@@ -7,6 +8,7 @@ import random
 import hashlib
 import subprocess
 import shutil
+import html as _html
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -17,6 +19,9 @@ from core.media_item import MediaItem
 from core.winproc import quiet
 
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
+ARCHIVE = "https://arctic-shift.photon-reddit.com/api"
+ARCHIVE_GAP = 2.5            # seconds between archive requests; it answers "slow down" with HTTP 422 otherwise
+RANGE_DAYS = {"hour": 1 / 24, "day": 1, "week": 7, "month": 30, "year": 365, "all": 365}
 MIN_REQUEST_INTERVAL = 6.5  # keeps us under Reddit's ~10 req/min anonymous cap
 
 BROWSER_HEADERS = {
@@ -75,7 +80,33 @@ class RedditSource(Source):
             return None
 
     @classmethod
+    def _archive_json(cls, path, params, timeout=20):
+        """One archive lookup (list of dicts) or None. Waits once if the archive says to slow down."""
+        url = f"{ARCHIVE}/{path}?" + urllib.parse.urlencode(params)
+        for attempt in (1, 2):
+            req = urllib.request.Request(url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    data = json.loads(r.read().decode("utf-8", "replace"))
+                return data.get("data") if isinstance(data, dict) else None
+            except urllib.error.HTTPError as e:
+                if e.code in (422, 429) and attempt == 1:
+                    time.sleep(6)
+                    continue
+                return None
+            except Exception:
+                return None
+        return None
+
+    @classmethod
     def _sub_exists(cls, name, timeout=8):
+        hit = cls._archive_json("subreddits/search", {"subreddit": name, "limit": 1}, timeout)
+        if isinstance(hit, list) and hit and isinstance(hit[0], dict) and hit[0].get("display_name"):
+            return hit[0]
+        return cls._sub_exists_reddit(name, timeout)
+
+    @classmethod
+    def _sub_exists_reddit(cls, name, timeout=8):
         """True when r/name is a real, readable subreddit. Tries about.json, then the RSS feed
         (the route the scraper itself uses, so it works whenever downloading does)."""
         data = cls._get_json(f"https://www.reddit.com/r/{urllib.parse.quote(name)}/about.json", timeout)
@@ -114,6 +145,13 @@ class RedditSource(Source):
             hit = cls._sub_exists(g)
             if hit:
                 add(hit)
+        time.sleep(ARCHIVE_GAP)
+        prefix = cls._archive_json("subreddits/search", {"subreddit_prefix": text.replace(" ", ""), "limit": 8})
+        for k in prefix or []:
+            if isinstance(k, dict):
+                add(k)
+        if len(found) >= 3:
+            return list(found.values())
         qs = urllib.parse.urlencode({"q": text, "limit": 8, "include_over_18": "on", "sort": "relevance"})
         data = cls._get_json(f"https://www.reddit.com/subreddits/search.json?{qs}")
         try:
@@ -136,6 +174,7 @@ class RedditSource(Source):
         self.ffmpeg_available = shutil.which("ffmpeg") is not None
         self._ffmpeg_warned = False
         self.seen_hashes = set()
+        self._archive_posts = {}          # post id -> the archive's post (galleries are read from it)
 
     # ---------- networking ----------
     def _throttle(self, url=""):
@@ -186,6 +225,97 @@ class RedditSource(Source):
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
+
+    # ---------- archive feed ----------
+    _archive_last = 0.0
+
+    def _archive_get(self, params, log, stop_event):
+        """One page of posts from the archive: a list, or None when it cannot be reached."""
+        url = f"{ARCHIVE}/posts/search?" + urllib.parse.urlencode(params)
+        for attempt in range(1, 5):
+            gap = ARCHIVE_GAP - (time.time() - self._archive_last)
+            if gap > 0 and stop_event.wait(gap):
+                return None
+            self._archive_last = time.time()
+            req = urllib.request.Request(url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = json.loads(r.read().decode("utf-8", "replace"))
+                posts = data.get("data") if isinstance(data, dict) else None
+                return posts if isinstance(posts, list) else None
+            except urllib.error.HTTPError as e:
+                if e.code in (422, 429, 502, 503) and attempt < 4:
+                    log(f"[Reddit archive] asked to slow down (HTTP {e.code}); waiting {10 * attempt}s", "warning")
+                    if stop_event.wait(10 * attempt):
+                        return None
+                    continue
+                log(f"[Reddit archive] HTTP {e.code}", "warning")
+                return None
+            except ValueError:                       # an answer that is not JSON: nothing to retry
+                return None
+            except Exception as ex:
+                if attempt < 3:
+                    stop_event.wait(3)
+                    continue
+                log(f"[Reddit archive] {ex}", "warning")
+                return None
+        return None
+
+    @staticmethod
+    def _entry_from_post(p):
+        """A feed-style entry from an archive post, so the RSS-era candidate code works unchanged."""
+        link = "https://www.reddit.com" + (p.get("permalink") or f"/comments/{p.get('id')}/")
+        url = p.get("url_overridden_by_dest") or p.get("url") or ""
+        esc = lambda s: _html.escape(s, quote=True)
+        body = f'<a href="{esc(link)}">[comments]</a> <a href="{esc(url)}">[link]</a>'
+        if not p.get("is_video"):
+            try:
+                body = f'<img src="{esc(p["preview"]["images"][0]["source"]["url"])}"> ' + body
+            except (KeyError, IndexError, TypeError):
+                pass
+        entry = {"title": p.get("title") or "media_file", "link": link, "content_html": body}
+        fb = (((p.get("media") or {}).get("reddit_video") or {}).get("fallback_url") or "").split("?")[0]
+        if fb:
+            entry["video_fallback"] = fb
+        return entry
+
+    def archive_entries(self, sub, sort, time_range, log, stop_event):
+        """Feed-style entries for r/sub from the archive; None when the archive cannot be reached.
+        New/Rising: the newest posts. Hot: the last 3 days by score. Top/Controversial: the period by score
+        (a post's score is the one the archive saw, so very fresh posts look lower than they are)."""
+        now = int(time.time())
+        params = {"subreddit": sub, "limit": 100, "sort": "desc"}
+        pages = 1
+        if sort in ("Top", "Controversial"):
+            params["after"] = now - int(RANGE_DAYS.get(time_range, 30) * 86400)
+            pages = 3
+        elif sort == "Hot":
+            params["after"] = now - 3 * 86400
+            pages = 2
+        posts = []
+        for _ in range(pages):
+            batch = self._archive_get(params, log, stop_event)
+            if batch is None:
+                if not posts:
+                    return None
+                break
+            posts += batch
+            if len(batch) < 100:
+                break
+            params["before"] = min(int(b.get("created_utc") or now) for b in batch)
+        if sort in ("Top", "Hot"):
+            posts.sort(key=lambda b: -(b.get("score") or 0))
+        elif sort == "Controversial":
+            posts.sort(key=lambda b: -(b.get("num_comments") or 0))
+        keep, seen = [], set()
+        for b in posts:
+            pid = b.get("id")
+            if not pid or pid in seen or b.get("removed_by_category") or b.get("is_self"):
+                continue
+            seen.add(pid)
+            self._archive_posts[pid.lower()] = b
+            keep.append(self._entry_from_post(b))
+        return keep[:100]
 
     # ---------- feed ----------
     def build_rss_url(self, sub, sort, time_range):
@@ -271,6 +401,41 @@ class RedditSource(Source):
             log(f"   -> redgifs API error: {ex}", "warning")
             return None
 
+    MIME_EXT = {"image/jpg": ".jpg", "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}
+
+    @classmethod
+    def parse_gallery(cls, data):
+        """Photo URLs of a gallery post, in album order, from the post's JSON listing."""
+        try:
+            post = data[0]["data"]["children"][0]["data"]
+            order = [i["media_id"] for i in post["gallery_data"]["items"]]
+            meta = post["media_metadata"]
+        except (KeyError, IndexError, TypeError):
+            return []
+        out = []
+        for mid in order:
+            m = meta.get(mid) or {}
+            ext = cls.MIME_EXT.get(m.get("m", ""))
+            # i.redd.it names the file after its real extension (.jpeg, not .jpg): read it from the picture's own link
+            src = _html.unescape(str((m.get("s") or {}).get("u") or (m.get("s") or {}).get("gif") or ""))
+            real = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
+            if ext and real in set(cls.MIME_EXT.values()) | {".jpeg"}:
+                ext = real
+            if m.get("status", "valid") == "valid" and ext:
+                out.append((f"https://i.redd.it/{mid}{ext}", ext))
+        return out
+
+    def resolve_gallery(self, post_id, log):
+        post = self._archive_posts.get(post_id)
+        if post:
+            return self.parse_gallery([{"data": {"children": [{"data": post}]}}])
+        try:
+            return self.parse_gallery(json.loads(
+                self._http_get_text(f"https://www.reddit.com/comments/{post_id}.json?raw_json=1")))
+        except Exception as ex:
+            log(f"   -> gallery lookup failed: {ex}", "warning")
+            return []
+
     def resolve_soundgasm(self, soundgasm_url, log):
         """Pull the direct .m4a URL out of a Soundgasm page."""
         try:
@@ -282,6 +447,8 @@ class RedditSource(Source):
             return None
 
     IMAGE_HOSTS = ("i.redd.it", "preview.redd.it", "imgur.com", "i.imgur.com", "reddit.com", "redd.it")
+    REAL_IMAGE_HOSTS = ("i.redd.it", "i.imgur.com")
+    MIN_IMAGE_PX = 400            # shorter side; smaller "images" are video stills or link previews
     IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
 
     def _thumbnail_ok(self, submission_url, entry):
@@ -313,10 +480,13 @@ class RedditSource(Source):
                 m = re.search(r"v\.redd\.it/([A-Za-z0-9]+)", submission_url)
                 if m:
                     vid_id = m.group(1)
-                    for res in ("1080", "720", "480", "360", "240"):
-                        candidates.append((
-                            f"https://v.redd.it/{vid_id}/DASH_{res}.mp4", ".mp4",
-                            f"v.redd.it DASH_{res}", "video"))
+                    if entry.get("video_fallback"):
+                        candidates.append((entry["video_fallback"], ".mp4", "v.redd.it (archive link)", "video"))
+                    for kind in ("CMAF", "DASH"):
+                        for res in ("1080", "720", "480", "360", "240"):
+                            candidates.append((
+                                f"https://v.redd.it/{vid_id}/{kind}_{res}.mp4", ".mp4",
+                                f"v.redd.it {kind}_{res}", "video"))
             elif "redgifs.com" in submission_url.lower():
                 redgifs_video = self.resolve_redgifs(submission_url, lambda *_: None)
                 if redgifs_video:
@@ -335,10 +505,25 @@ class RedditSource(Source):
                 full_url = self.upgrade_to_source_resolution(orig_url)
                 if full_url != orig_url:
                     candidates.append((full_url, ext, "RSS image upgraded to source resolution", "image"))
-                candidates.append((orig_url, ext, "RSS preview image (source unavailable)", "image"))
+                # Only a genuine image host may stand in: preview/external-preview URLs are video stills.
+                if (urllib.parse.urlparse(orig_url).hostname or "") in self.REAL_IMAGE_HOSTS:
+                    candidates.append((orig_url, ext, "RSS image", "image"))
         return candidates
 
-    def download_one(self, media_url, ext, clean_title, dest_dir, log):
+    @classmethod
+    def too_small(cls, content):
+        """True for a picture whose shorter side is under MIN_IMAGE_PX (or a tiny file when PIL is missing)."""
+        try:
+            from PIL import Image
+            import io
+            with Image.open(io.BytesIO(content)) as im:
+                return min(im.size) < cls.MIN_IMAGE_PX
+        except ImportError:
+            return len(content) < 40000
+        except Exception:
+            return False
+
+    def download_one(self, media_url, ext, clean_title, dest_dir, log, check_size=False):
         low = media_url.lower()
         if "redgifs" in low:
             referer = "https://www.redgifs.com/"
@@ -351,6 +536,10 @@ class RedditSource(Source):
             content = self.http_get_bytes(media_url, referer=referer)
         except Exception as ex:
             log(f"   -> failed to fetch file: {str(ex)} [{media_url}]", "warning")
+            return "fail", None
+
+        if check_size and self.too_small(content):
+            log(f"   -> too small to be a real image, skipped [{media_url}]", "warning")
             return "fail", None
 
         file_hash = hashlib.md5(content).hexdigest()
@@ -378,7 +567,7 @@ class RedditSource(Source):
         vid_id = m.group(1)
 
         audio_bytes = None
-        for a_name in ("DASH_audio.mp3", "DASH_AUDIO_128.mp3", "DASH_audio_128.mp3"):
+        for a_name in ("CMAF_AUDIO_128.mp4", "CMAF_AUDIO_64.mp4", "DASH_audio.mp3", "DASH_AUDIO_128.mp3", "DASH_audio_128.mp3"):
             try:
                 audio_bytes = self.http_get_bytes(f"https://v.redd.it/{vid_id}/{a_name}",
                                                     referer="https://www.reddit.com/")
@@ -426,22 +615,24 @@ class RedditSource(Source):
         if getattr(self, "_site_check", False):
             self.rate_limiter.min_interval = 1.5          # a check makes only a handful of requests
         os.makedirs(dest_dir, exist_ok=True)
-        rss_url = self.build_rss_url(sub, sort or "New", time_range or "month")
-        log(f"Fetching RSS feed for r/{sub} ({sort})...")
-        xml_text = self.http_get(rss_url, log)
-        if xml_text is None:
-            log("Could not retrieve subreddit feed. Aborting.", "error")
-            return []
-
-        entries = self.parse_feed(xml_text, log)
+        log(f"Fetching r/{sub} ({sort}) from the Reddit archive...")
+        entries = self.archive_entries(sub, sort or "New", time_range or "month", log, stop_event)
+        if entries is None:
+            log("The archive could not be reached; trying Reddit's own feed (Reddit ended it on 2026-11-13)...", "warning")
+            rss_url = self.build_rss_url(sub, sort or "New", time_range or "month")
+            xml_text = self.http_get(rss_url, log)
+            if xml_text is None:
+                log("Could not retrieve subreddit feed. Aborting.", "error")
+                return []
+            entries = self.parse_feed(xml_text, log)
         if not entries:
-            log("No posts found, subreddit is private, or feed format changed.", "error")
+            log("No posts found (or the subreddit is private, banned or has no pictures).", "error")
             return []
         if randomize:
             random.shuffle(entries)
 
         log(f"Found {len(entries)} posts. Resolving media "
-            f"(~{MIN_REQUEST_INTERVAL:.1f}s between requests)...")
+            "...")
         results = []
         images_kept = 0
         videos_kept = 0
@@ -478,11 +669,36 @@ class RedditSource(Source):
                 log(f"[{idx}/{total}] skipped (prioritizing images): {clean_title}")
                 continue
 
+            gallery = []
+            if post_id and "/gallery/" in (self.extract_submission_link(entry.get("content_html", "")) or ""):
+                gallery = self.resolve_gallery(post_id, log)
+            if gallery:
+                got = 0
+                for g_url, g_ext in gallery:
+                    if stop_event.is_set() or len(results) >= limit:
+                        break
+                    res, path = self.download_one(g_url, g_ext, clean_title, dest_dir, log, check_size=True)
+                    if res == "ok":
+                        got += 1
+                        images_kept += 1
+                        results.append(MediaItem(
+                            file_path=path, caption=title, media_type="image",
+                            source_label=f"r/{sub} via Reddit RSS", post_id=post_id,
+                            source_type="reddit"))
+                        if item_cb is not None:
+                            item_cb(results[-1])
+                        if early_preview_cb is not None and len(results) == 3:
+                            early_preview_cb(list(results))
+                            early_preview_cb = None
+                log(f"[{idx}/{total}] album: {got} of {len(gallery)} photo(s): {clean_title}")
+                continue
+
             result, dest_path, media_type = "fail", None, "image"
             for url, ext, cand_label, cand_type in candidates:
                 if stop_event.is_set():
                     break
-                result, dest_path = self.download_one(url, ext, clean_title, dest_dir, log)
+                result, dest_path = self.download_one(url, ext, clean_title, dest_dir, log,
+                                                          check_size=(cand_type == "image"))
                 if result in ("ok", "dupe"):
                     media_type = cand_type
                     if result == "ok" and cand_label.startswith("v.redd.it DASH_"):

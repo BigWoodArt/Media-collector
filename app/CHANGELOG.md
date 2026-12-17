@@ -1,8 +1,29 @@
 # Changelog
 
-## v0.1.11
+## v0.1.13
+- **Find sizes for the new sites:** EliteBabes shows the site's real total (tag count, or the word-search total); Pictoa shows a rough size (`~`, albums per page x page count); PornGIF shows the results on its page; Pornhub shows the first page as an at-least figure (`30+`) because the site publishes no total.
+- **New sites** (ported from Autoedgeware; first written by PerStrateg): Pictoa, EliteBabes, PornGIF, Pornhub Photos and Pornhub GIFs. All are in the picker and in Find. Pornhub GIFs over 100 MB are skipped; big files download in ranged pieces (`sources/http_bytes.py`).
+- **Luscious** (new, `sources/luscious_source.py`): words search albums and take up to 10 pictures from each; an album address or `album:123` takes the whole album. Orders: Trending, Newest, Top rated, Best match. Full originals, animations as mp4, no login. The picture request was first worked out by PerStrateg in the DefeatAds extension.
+- **Reddit:** Reddit ended its RSS feeds on 2026-11-13, so posts come from the public Arctic Shift archive (New, Hot, Top, Controversial). The old feed is kept as a fallback. v.redd.it files use the new `CMAF_*` names; gallery photos keep their real extension.
+- **Pornhub Photos and GIFs:** members only. Settings > Pornhub cookie > Connect browser (log in in the window that opens, Google login works). From some connections the site still refuses the saved login.
+- **Other fixes:** e621 (new API shape), Lemmy (site check word), Rule34 (key pasted in the User ID box), next-page detection for PornPics and Babehub.
+
+## v0.1.12
+- **Rule34:** pasted `&api_key=...&user_id=...` strings are split automatically; the User ID must be the account number (a username is rejected with a clear message); the API key must not be empty. Errors now say which part is wrong.
+- **run.bat:** finds Python through the `py` launcher too, ignores the Windows Store shortcut, and shows plain instructions when Python (or Tk, or Pillow) is missing.
+- **Find list:** three columns (Site, Tag, Results); click a heading to sort, click again to reverse. At most 5 matches per site. PornPics Find shows the plain search, the straight category, and the Shemale/Gay versions of the word (e.g. blonde-shemale) with result counts (the site lists at most 1000 per search).
+- **New sites:** PornPics and Babehub (`sources/gallery_sites.py`). Search, open each gallery, download every picture inside; tags and a minimum rating. No date on either site. Both are in Find > Match: Babehub lists matching tags, models and channels with counts plus galleries; PornPics lists tags and galleries. Babehub searches use its tag, model and channel pages (its own search box only returns the home page).
+- **Reddit albums:** a post with several photos now downloads every photo, in album order (was the first only).
+- **Reddit images:** video stills and link previews (small, or Redgifs-watermarked) are no longer saved as images. Pictures under 400 px on the short side are skipped.
+- **Find fixes:** PMV Haven asks its three lookups at once (was one after another, so it could run out of time). HypnoTube now shows about how many videos match instead of "-", and drops a search with no matches. A small site always keeps its two best matches in the list, even when big sites fill the 80-row cap.
+- **Search... button** under Find: tick which sites Find asks, in a two-column window. Find's status text is shorter to make room.
+- **Redgifs niches:** a typed word now searches the Redgifs niches (curated playlists) that are really about it, then the tag, then a text search that keeps only clips mentioning the word. Find lists niches and the most-used tags. New search forms `niche:<id>` and `tag:<Tag>`.
+- **Update check:** at start-up the program asks GitHub for the latest version and shows "Update available" in the footer (click to open the page). Off switch in Settings.
+- **Interface refresh:** the three columns are now separate cards with gaps between them; flatter buttons, slimmer scrollbars, roomier tables and fields. Same colours.
 - Folder layout: `run.bat`, `collections/` and `app/` (program, tests, tools). Removed unused code (Civitai source, helpers, imports) and trimmed comments.
 - New collection: themed name dialog. Stale `collections` path from a copied app now falls back to this app's own folder.
+
+## v0.1.11
 - **Site list has headings:** Image boards / Video / Image & mixed / Audio. Find > Match rows for PMV Haven and HypnoTube now start with the site name.
 - **Two new video sites (category "Videos"):**
   - **PMV Haven** - uses the site's own JSON API. Search words, `tag:Trans`, `creator:Infinite`, or empty for everything.

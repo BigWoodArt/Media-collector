@@ -9,12 +9,13 @@ import platform
 import queue
 import sys
 import threading
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import theme
-from core import collector, settings
-from core.collector import Collection, Job, Options, Pick
+from core import collector, settings, updates
+from core.collector import Collection, Job, Options, Pick, has_lookup
 from core.query_clean import clean_query
 from core.thumbs import make_thumb
 from core.util import open_path
@@ -31,6 +32,7 @@ except ImportError:
 
 TYPES = (("image", "Images"), ("video", "Videos"), ("audio", "Audio"))
 MIN_MATCH_SIZE = 100          # "Hide small matches" floor
+MATCH_COLUMNS = (("site", "Site"), ("tag", "Tag"), ("size", "Results"))
 STRIP_THUMB, STRIP_GAP, STRIP_MAX = 72, 6, 300
 MAX_LOG_LINES = 50000
 NOTICE = ("This tool collects media from public sites, several of which host adult material (18+ only).\n\n"
@@ -57,11 +59,15 @@ def status_tag(p, running=False):
     return {"done": "ok", "empty": "bad", "failed": "bad", "stopped": "bad"}.get(p.status, "")
 
 
-def short(n):
+def short(n, approx=""):
+    """Compact count. approx '~' = rough estimate, '+' = at least."""
     try:
         n = int(n)
     except (TypeError, ValueError):
         return "-"
+    if approx in ("~", "+"):
+        t = short(n)
+        return "~" + t if approx == "~" else t + "+"
     def trim(x):
         return f"{x:.1f}".rstrip("0").rstrip(".")
     return f"{trim(n / 1_000_000)}M" if n >= 1_000_000 else f"{trim(n / 1000)}k" if n >= 10_000 else str(n)
@@ -73,10 +79,8 @@ class CollectorApp(tk.Tk):
         self.title(f"Media Collector v{settings.APP_VERSION}")
         self.geometry("1320x820")
         self.minsize(1080, 600)
-        self.configure(bg=theme.BG)
+        self.configure(bg=theme.WINDOW_BG)
         theme.apply_theme(self)
-        ttk.Style().configure("TSpinbox", fieldbackground=theme.PANEL_BG, foreground=theme.TEXT_FG,
-                              background=theme.PANEL_BG, arrowcolor=theme.CRIMSON, insertcolor=theme.TEXT_FG)
         self.cfg = settings.load()
         self._running_iids, self._finished_iids = set(), set()
         self._wait_what = ""
@@ -91,6 +95,7 @@ class CollectorApp(tk.Tk):
         self.collection = None
         self._suggest_token = 0
         self._suggest_q = queue.Queue()
+        self._update_q = queue.Queue()
         self._check_q = queue.Queue()
         self._check_stop = None
         self._big_photo = None
@@ -100,45 +105,58 @@ class CollectorApp(tk.Tk):
         self._load_collection(self.cfg.get("last_collection") or "My collection")
         self.after(100, self._poll)
         self.after(300, self._first_run_notice)
+        if self.cfg.get("check_updates", True):
+            threading.Thread(target=self._check_update, daemon=True).start()
+
+    def _check_update(self):
+        newer = updates.newer_available(settings.APP_VERSION)
+        if newer:
+            self._update_q.put(newer)
+
+    def _show_update(self, version):
+        self.update_lbl.config(text=f"Update available: v{version}  (click to open GitHub)")
+        self.update_lbl.pack(side="left", padx=(14, 0))
 
     # ================================================================ layout
     def _build(self):
-        top = ttk.Frame(self)
-        top.pack(side="top", fill="x", padx=12, pady=(10, 4))
-        ttk.Label(top, text="Collection", font=theme.FONT_BOLD).pack(side="left")
+        top = ttk.Frame(self, style="Window.TFrame")
+        top.pack(side="top", fill="x", padx=14, pady=(12, 4))
+        ttk.Label(top, text="Collection", style="Window.TLabel", font=theme.FONT_BOLD).pack(side="left")
         self.col_var = tk.StringVar()
         self.col_box = ttk.Combobox(top, textvariable=self.col_var, width=30)
         self.col_box.pack(side="left", padx=8)
         self.col_box.bind("<<ComboboxSelected>>", lambda e: self._load_collection(self.col_var.get()))
         self.col_box.bind("<Return>", lambda e: self._load_collection(self.col_var.get()))
-        tip(ttk.Button(top, text="New", command=self._new_collection),
+        tip(ttk.Button(top, text="New", style="Plus.TButton", command=self._new_collection),
             "Start a new, empty collection.").pack(side="left")
         tip(self.col_box, "A collection is a themed folder that remembers its searches and what it has fetched. "
                           "Pick one, or type a new name and press Enter.")
-        self.check_btn = tip(ttk.Button(top, text="Check all sites", command=self._check_sites),
+        self.check_btn = tip(ttk.Button(top, text="Check all sites", style="Plus.TButton", command=self._check_sites),
                              "One tiny search per site: shows which sources are live right now.")
         self.check_btn.pack(side="right", padx=(6, 0))
         for text, cmd, hint in (("Settings", self._settings, "Collections folder and site accounts/keys."),
                                 ("Export ZIP", self._export_zip, "Zip the collection's media."),
                                 ("Open folder", self._open_folder, "Show this collection's files.")):
-            tip(ttk.Button(top, text=text, command=cmd), hint).pack(side="right", padx=(6, 0))
+            tip(ttk.Button(top, text=text, style="Plus.TButton", command=cmd), hint).pack(side="right", padx=(6, 0))
 
         # footer first: always visible, whatever the window size
-        foot = ttk.Frame(self)
-        foot.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
+        foot = ttk.Frame(self, style="Window.TFrame")
+        foot.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
         self.progress = ttk.Progressbar(foot, mode="determinate")
         self.progress.pack(fill="x", pady=(0, 6))
-        row = ttk.Frame(foot)
+        row = ttk.Frame(foot, style="Window.TFrame")
         row.pack(fill="x")
-        self.status = ttk.Label(row, text="Ready.", style="Muted.TLabel")
+        self.status = ttk.Label(row, text="Ready.", style="Window.Muted.TLabel")
         self.status.pack(side="left")
+        self.update_lbl = ttk.Label(row, text="", style="Window.TLabel", foreground=theme.LIGHT_VIOLET, cursor="hand2")
+        self.update_lbl.bind("<Button-1>", lambda e: webbrowser.open(updates.PAGE_URL))
         # red flashing dot + note while a site's own rate limit makes us wait (so it's clear it isn't the program)
-        self.wait_lbl = ttk.Label(row, text="", foreground=theme.CRIMSON)
-        self.wait_dot = tk.Canvas(row, width=14, height=14, bg=theme.BG, highlightthickness=0)
+        self.wait_lbl = ttk.Label(row, text="", style="Window.TLabel", foreground=theme.CRIMSON)
+        self.wait_dot = tk.Canvas(row, width=14, height=14, bg=theme.WINDOW_BG, highlightthickness=0)
         self.wait_dot.create_oval(2, 2, 12, 12, fill=theme.CRIMSON, outline="", tags="dot")
         self._wait_until, self._wait_on = 0.0, False
         self.after(500, self._flash_wait)
-        self.start_btn = ttk.Button(row, text="Start", command=self._start)
+        self.start_btn = ttk.Button(row, text="Start", style="Accent.TButton", command=self._start)
         self.start_btn.pack(side="right")
         self.stop_btn = ttk.Button(row, text="Stop", command=self._stop, state="disabled")
         self.stop_btn.pack(side="right", padx=6)
@@ -149,26 +167,29 @@ class CollectorApp(tk.Tk):
                                 "Give up on the search(es) running now (keeps what they already found) and start the next one.")
         self.skip_src_btn.pack(side="right", padx=(0, 6))
         # current-file progress sits inline on this line (fixed width, so nothing shifts when it appears)
-        self.dl_lbl = ttk.Label(row, text="", style="Muted.TLabel", width=46, anchor="e")
+        self.dl_lbl = ttk.Label(row, text="", style="Window.Muted.TLabel", width=46, anchor="e")
         self.dl_lbl.pack(side="right", padx=(0, 10))
 
         self.nb = ttk.Notebook(self)
-        self.nb.pack(side="top", fill="both", expand=True, padx=12, pady=4)
-        collect = ttk.Frame(self.nb)
-        logtab = ttk.Frame(self.nb)
+        self.nb.pack(side="top", fill="both", expand=True, padx=14, pady=4)
+        collect = ttk.Frame(self.nb, style="Window.TFrame")
+        logtab = ttk.Frame(self.nb, style="Window.TFrame")
         self.nb.add(collect, text="Collect")
         self.nb.add(logtab, text="Log")
 
-        pane = tk.PanedWindow(collect, orient="horizontal", bg=theme.BG, sashwidth=6, bd=0, sashrelief="flat")
-        pane.pack(fill="both", expand=True, pady=(6, 0))
-        left, centre, right = ttk.Frame(pane), ttk.Frame(pane), ttk.Frame(pane)
-        pane.add(left, minsize=290, width=330, stretch="never")
-        pane.add(centre, minsize=420, stretch="always")
-        pane.add(right, minsize=240, width=330, stretch="never")
-        self._build_left(left)
-        self._build_centre(centre)
-        self._build_right(right)
-        self._build_log(logtab)
+        pane = tk.PanedWindow(collect, orient="horizontal", bg=theme.WINDOW_BG, sashwidth=14, bd=0,
+                              sashrelief="flat", opaqueresize=True)
+        pane.pack(fill="both", expand=True)
+        cards = [theme.card(pane) for _ in range(3)]
+        pane.add(cards[0][0], minsize=300, width=340, stretch="never")
+        pane.add(cards[1][0], minsize=420, stretch="always")
+        pane.add(cards[2][0], minsize=260, width=340, stretch="never")
+        self._build_left(cards[0][1])
+        self._build_centre(cards[1][1])
+        self._build_right(cards[2][1])
+        lo, li = theme.card(logtab)
+        lo.pack(fill="both", expand=True)
+        self._build_log(li)
 
     # ---------------------------------------------------------------- left: find + add by name
     def _build_left(self, f):
@@ -195,17 +216,25 @@ class CollectorApp(tk.Tk):
         add_help(r, "Asks every site for its own real matches (subreddits, tags, communities), most popular "
                     "first. Select one or more and press Add →. They use the Limit and Type values below.",
                  side="left", padx=4)
-        self.find_status = ttk.Label(f, text="Type a topic and press Find.", style="Muted.TLabel", wraplength=300)
-        self.find_status.pack(anchor="w", pady=(0, 4))
+        r2 = ttk.Frame(f)
+        r2.pack(fill="x", pady=(0, 4))
+        self.sites_btn = tip(ttk.Button(r2, text="Search...", style="Small.TButton", command=self._pick_find_sites),
+                             "Choose which sites Find asks.")
+        self.sites_btn.pack(side="right")
+        self.find_status = ttk.Label(r2, text="Type a topic, press Find.", style="Muted.TLabel", wraplength=190)
+        self.find_status.pack(side="left", anchor="w")
+        self._update_sites_btn()
 
         box = ttk.Frame(f)
         box.pack(fill="both", expand=True)
-        self.match_tree = ttk.Treeview(box, columns=("name", "size"), show="headings", selectmode="extended",
+        self.match_tree = ttk.Treeview(box, columns=("site", "tag", "size"), show="headings", selectmode="extended",
                                        height=3)
-        self.match_tree.heading("name", text="Match")
-        self.match_tree.heading("size", text="Size")
-        self.match_tree.column("name", width=200, minwidth=80, stretch=True)
-        self.match_tree.column("size", width=56, minwidth=40, stretch=False, anchor="e")
+        self.match_sort = None                      # (column, descending) once a heading is clicked
+        for col, text in MATCH_COLUMNS:
+            self.match_tree.heading(col, text=text, command=lambda c=col: self._sort_matches(c))
+        self.match_tree.column("site", width=78, minwidth=50, stretch=False)
+        self.match_tree.column("tag", width=130, minwidth=60, stretch=True)
+        self.match_tree.column("size", width=60, minwidth=44, stretch=False, anchor="e")
         sb = ttk.Scrollbar(box, orient="vertical", command=self.match_tree.yview)
         self.match_tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -386,7 +415,7 @@ class CollectorApp(tk.Tk):
         box.pack(fill="both", expand=True, pady=(2, 4))
         cols = (("status", "Status", 100, 70, False), ("site", "Site", 70, 50, False),
                 ("query", "Query", 110, 60, True), ("sort", "Sort", 120, 60, False),
-                ("limit", "Limit", 40, 32, False), ("opts", "Options", 80, 40, False))
+                ("limit", "Limit", 56, 48, False), ("opts", "Options", 80, 40, False))
         self.tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings", selectmode="extended", height=4)
         for key, title, w, mw, stretch in cols:
             self.tree.heading(key, text=title)
@@ -426,7 +455,7 @@ class CollectorApp(tk.Tk):
                   style="Muted.TLabel").pack(side="bottom", anchor="w")
         self.caption = ttk.Label(f, text="Downloads appear here.", style="Muted.TLabel", wraplength=380)
         self.caption.pack(side="bottom", anchor="w", pady=(4, 2))
-        self.big = tk.Canvas(f, bg=theme.LOG_BG, highlightthickness=1, highlightbackground=theme.PANEL_BG)
+        self.big = tk.Canvas(f, bg=theme.LOG_BG, highlightthickness=1, highlightbackground=theme.BORDER)
         self.big.pack(side="top", fill="both", expand=True)
         self.big.bind("<Configure>", lambda e: self._schedule_redraw())
 
@@ -441,7 +470,8 @@ class CollectorApp(tk.Tk):
         wrap = ttk.Frame(f)
         wrap.pack(fill="both", expand=True)
         self.log = tk.Text(wrap, bg=theme.LOG_BG, fg=theme.TEXT_FG, insertbackground=theme.TEXT_FG,
-                           font=("Consolas", 9), relief="flat", wrap="none", state="disabled")
+                           font=("Consolas", 9), relief="flat", wrap="none", state="disabled",
+                           highlightthickness=1, highlightbackground=theme.BORDER, highlightcolor=theme.BORDER)
         ys = ttk.Scrollbar(wrap, orient="vertical", command=self.log.yview)
         xs = ttk.Scrollbar(f, orient="horizontal", command=self.log.xview)
         self.log.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -581,17 +611,37 @@ class CollectorApp(tk.Tk):
         q = self.query_var.get().strip()
         if not q:
             return
+        ids = self._find_ids()
+        if not ids:
+            self.find_status.config(text="No sites ticked.")
+            return
         self._suggest_token += 1
         token = self._suggest_token
-        self.find_status.config(text=f"Asking {len(SOURCE_CLASSES)} sites for matches to '{q}'...")
-        self._log(f"find '{q}' (asking {len(SOURCE_CLASSES)} sites)", "debug")
+        self.find_status.config(text=f"Asking {len(ids)} sites...")
+        self._log(f"find '{q}' (asking {len(ids)} sites)", "debug")
 
         reports = []
 
         def work():
-            found = collector.suggest_all(q, report=lambda site, n, secs: reports.append((site, n, secs)))
+            found = collector.suggest_all(q, ids, report=lambda site, n, secs: reports.append((site, n, secs)))
             self._suggest_q.put((token, q, found, reports))
         threading.Thread(target=work, daemon=True).start()
+
+    def _find_ids(self):
+        """Sites Find asks: the ones with a lookup, minus those unticked in Search..."""
+        skip = set(self.cfg.get("find_skip") or [])
+        return [c.id for c in SOURCE_CLASSES if has_lookup(c) and c.id not in skip]
+
+    def _update_sites_btn(self):
+        left, total = len(self._find_ids()), sum(1 for c in SOURCE_CLASSES if has_lookup(c))
+        self.sites_btn.config(text="Search..." if left == total else f"Search... ({left}/{total})")
+
+    def _pick_find_sites(self):
+        dlg = SitePicker(self, set(self.cfg.get("find_skip") or []))
+        if dlg.result is not None:
+            self.cfg["find_skip"] = sorted(dlg.result)
+            settings.save(self.cfg)
+            self._update_sites_btn()
 
     def _show_matches(self, token, q, found, reports=()):
         if token != self._suggest_token:
@@ -607,23 +657,49 @@ class CollectorApp(tk.Tk):
         self._silent = sorted(site for site, n, _ in reports if n == 0)
         self._render_matches()
 
+    def _sort_matches(self, col):
+        """Clicking a heading sorts by it; clicking again reverses. Results start with the biggest."""
+        if self.match_sort and self.match_sort[0] == col:
+            desc = not self.match_sort[1]
+        else:
+            desc = col == "size"
+        self.match_sort = (col, desc)
+        self._render_matches()
+
+    def _match_order(self):
+        rows = list(enumerate(self.matches))
+        if not self.match_sort:
+            return rows
+        col, desc = self.match_sort
+        if col == "size":                             # unknown sizes always go last
+            known = sorted((r for r in rows if r[1]["count"] is not None), key=lambda r: r[1]["count"], reverse=desc)
+            return known + [r for r in rows if r[1]["count"] is None]
+        key = (lambda r: (r[1]["site"].lower(), -(r[1]["count"] or 0))) if col == "site" else \
+            (lambda r: str(r[1].get("tag") or r[1]["label"]).lower())
+        return sorted(rows, key=key, reverse=desc)
+
     def _render_matches(self):
         self.match_tree.delete(*self.match_tree.get_children())
+        for col, text in MATCH_COLUMNS:
+            arrow = ""
+            if self.match_sort and self.match_sort[0] == col:
+                arrow = " \u25bc" if self.match_sort[1] else " \u25b2"
+            self.match_tree.heading(col, text=text + arrow)
         shown = 0
-        for i, m in enumerate(self.matches):
+        for i, m in self._match_order():
             if (self.hide_small.get() and m["count"] is not None and m["count"] < MIN_MATCH_SIZE
                     and not m.get("nofilter")):
                 continue
-            self.match_tree.insert("", "end", iid=str(i), values=(m["label"], short(m["count"])))
+            self.match_tree.insert("", "end", iid=str(i),
+                                   values=(m["site"], m.get("tag") or m["label"], short(m["count"], m.get("approx", ""))))
             shown += 1
         hidden = len(self.matches) - shown
         silent = getattr(self, "_silent", [])
-        note = f" No answer from: {', '.join(silent)} (see Log)." if silent else ""
+        note = f" No answer: {', '.join(silent)}." if silent else ""
         if not self.matches:
-            self.find_status.config(text="No matches. Some sites have no lookup: use the Add search box." + note)
+            self.find_status.config(text="No matches." + note)
         else:
-            self.find_status.config(text=f"{shown} match(es), most popular first"
-                                         + (f" ({hidden} small hidden)." if hidden else ".") + note)
+            self.find_status.config(text=f"{shown} matches" + (f", {hidden} small hidden" if hidden else "") + "." + note)
 
     def _new_pick(self, source_id, value, label):
         """A pick from Find: Limit and Type come from the form; Sort/Min score only when it is the form's own site."""
@@ -922,6 +998,10 @@ class CollectorApp(tk.Tk):
         except queue.Empty:
             pass
         try:
+            self._show_update(self._update_q.get_nowait())
+        except queue.Empty:
+            pass
+        try:
             while True:
                 self._handle_check(self._check_q.get_nowait())
         except queue.Empty:
@@ -943,7 +1023,7 @@ class CollectorApp(tk.Tk):
             if not self.wait_dot.winfo_manager():
                 self.wait_lbl.pack(side="left", padx=(12, 0))
                 self.wait_dot.pack(side="left", padx=(8, 0), before=self.wait_lbl)
-            self.wait_dot.itemconfig("dot", fill=theme.CRIMSON if self._wait_on else theme.BG)
+            self.wait_dot.itemconfig("dot", fill=theme.CRIMSON if self._wait_on else theme.WINDOW_BG)
             self.wait_lbl.config(text=f"{self._wait_what} - waiting {left:.0f}s")
         elif self.wait_dot.winfo_manager():
             self.wait_dot.pack_forget()
@@ -1097,6 +1177,48 @@ def _ffmpeg():
     return FFMPEG_AVAILABLE
 
 
+class SitePicker(tk.Toplevel):
+    """Tick the sites Find should ask, in two columns. .result is the set of UNticked site ids, or None if cancelled."""
+
+    def __init__(self, parent, skipped):
+        super().__init__(parent)
+        self.result = None
+        self.title("Search sites")
+        self.configure(bg=theme.BG)
+        self.resizable(False, False)
+        self.transient(parent)
+        ttk.Label(self, text="Find asks the ticked sites.").pack(padx=16, pady=(14, 6), anchor="w")
+        sites = sorted((c for c in SOURCE_CLASSES if has_lookup(c)), key=lambda c: c.label.lower())
+        self.vars = {c.id: tk.BooleanVar(value=c.id not in skipped) for c in sites}
+        grid = ttk.Frame(self)
+        grid.pack(padx=16, pady=4, anchor="w")
+        half = (len(sites) + 1) // 2
+        for i, c in enumerate(sites):
+            theme.make_checkbutton(grid, c.label, self.vars[c.id]).grid(
+                row=i % half, column=i // half, sticky="w", padx=(0, 28), pady=1)
+        row = ttk.Frame(self)
+        row.pack(padx=16, pady=12, fill="x")
+        ttk.Button(row, text="All", style="Plus.TButton", command=lambda: self._set(True)).pack(side="left")
+        ttk.Button(row, text="None", style="Plus.TButton", command=lambda: self._set(False)).pack(side="left", padx=6)
+        ttk.Button(row, text="Cancel", style="Plus.TButton", command=self.destroy).pack(side="right")
+        ttk.Button(row, text="OK", command=self._ok).pack(side="right", padx=(0, 6))
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.update_idletasks()
+        x = parent.winfo_rootx() + 60
+        y = parent.winfo_rooty() + 80
+        self.geometry(f"+{x}+{y}")
+        self.grab_set()
+        self.wait_window(self)
+
+    def _set(self, on):
+        for v in self.vars.values():
+            v.set(on)
+
+    def _ok(self):
+        self.result = {sid for sid, v in self.vars.items() if not v.get()}
+        self.destroy()
+
+
 class NameDialog(tk.Toplevel):
     """Themed single-line prompt; .result is the text or None."""
 
@@ -1160,6 +1282,9 @@ class SettingsDialog(tk.Toplevel):
         add_help(r, "How many different sites are searched at the same time, so one slow or rate-limited site "
                     "doesn't hold up the rest. A site's own searches still run one after another. 1 = one at a time.",
                  side="left", padx=8)
+        self.upd_var = tk.BooleanVar(value=bool(cfg.get("check_updates", True)))
+        theme.make_checkbutton(body, "Check GitHub for a newer version when the program starts", self.upd_var).pack(
+            anchor="w", pady=(6, 0))
         ttk.Label(body, text="Accounts and keys are all optional unless noted. Stored only in "
                              "collector_settings.json next to the program.", style="Muted.TLabel",
                   wraplength=560).pack(anchor="w", pady=(8, 2))
@@ -1177,6 +1302,9 @@ class SettingsDialog(tk.Toplevel):
             if (site, arg) == ("rule34", "cookie"):
                 self.r34_btn = ttk.Button(r, text="Connect browser", command=self._connect_rule34)
                 self.r34_btn.pack(side="left", padx=(6, 0))
+            if (site, arg) == ("pornhub_images", "cookie"):
+                self.ph_btn = ttk.Button(r, text="Connect browser", command=self._connect_pornhub)
+                self.ph_btn.pack(side="left", padx=(6, 0))
             add_help(r, hint, side="left", padx=8)
         self.status_var = tk.StringVar()
         ttk.Label(body, textvariable=self.status_var, style="Muted.TLabel", wraplength=560).pack(anchor="w", pady=(6, 0))
@@ -1228,6 +1356,44 @@ class SettingsDialog(tk.Toplevel):
                 else:
                     self.status_var.set(box["err"])
                 self.hf_btn.state(["!disabled"])
+            else:
+                if box.get("msg"):
+                    self.status_var.set(box["msg"])
+                self.after(500, poll)
+        poll()
+
+    def _connect_pornhub(self):
+        """Open a real browser on Pornhub's login page; the user logs in (Google login works), then the session's
+        cookies + browser ID are taken over. The password never passes through this program."""
+        import threading
+        from core import browser_session
+        self.ph_btn.state(["disabled"])
+        self.status_var.set("Opening the Pornhub login...")
+        box = {}
+
+        def work():
+            try:
+                box["res"] = browser_session.capture_pornhub(
+                    status=lambda m: box.__setitem__("msg", m), cancelled=lambda: box.get("stop", False))
+            except Exception as ex:
+                box["err"] = str(ex)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.bind("<Destroy>", lambda e: box.__setitem__("stop", True) if e.widget is self else None)
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            if "res" in box:
+                self.vars[("pornhub_images", "cookie")].set(box["res"]["cookie"])
+                self.vars[("pornhub_images", "user_agent")].set(box["res"]["user_agent"])
+                self._save()                       # connected: keep it and close, nothing else to click
+            elif "err" in box:
+                if box["err"] == "NEED_FALLBACK":
+                    self.status_var.set("No Chrome or Edge found. Install the browser component first.")
+                else:
+                    self.status_var.set(box["err"])
+                self.ph_btn.state(["!disabled"])
             else:
                 if box.get("msg"):
                     self.status_var.set(box["msg"])
@@ -1289,6 +1455,7 @@ class SettingsDialog(tk.Toplevel):
             self.cfg["parallel_sites"] = min(8, max(1, int(self.par_var.get().strip() or 3)))
         except ValueError:
             self.cfg["parallel_sites"] = 3
+        self.cfg["check_updates"] = bool(self.upd_var.get())
         creds = dict(self.cfg.get("credentials") or {})      # keep fields for sites not shown (e.g. disabled ones)
         for (site, arg), var in self.vars.items():
             creds.setdefault(site, {})[arg] = var.get().strip()

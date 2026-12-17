@@ -332,5 +332,58 @@ def capture_hentai_foundry(**kw):
     return capture("https://www.hentai-foundry.com/", "hentai-foundry.com", "hentai foundry", **kw)
 
 
+def _ph_verify(header, ua):
+    """True once a plain request with these cookies gets the GIF page itself (a visitor is sent to the home page)."""
+    try:
+        req = urllib.request.Request("https://www.pornhub.com/gifs",
+                                     headers={"User-Agent": ua, "Cookie": header, "Accept": "text/html",
+                                              "Referer": "https://www.pornhub.com/"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            page = resp.read().decode("utf-8", "replace")
+            path = resp.geturl().split("pornhub.com", 1)[-1].split("?")[0].rstrip("/")
+    except Exception as ex:
+        _debug(f"pornhub verify failed: {type(ex).__name__}: {ex}")
+        return False
+    ok = path.startswith("/gifs") and "/gif/" in page
+    _debug(f"pornhub verify: members_page={ok} path={path!r} len={len(page)}")
+    return ok
+
+
+def capture_pornhub(status=lambda msg: None, cancelled=lambda: False, **kw):
+    """Two steps, so Google login works: Google refuses to sign anyone in inside a browser a program is steering.
+    1. Open the browser normally (nothing attached) on Pornhub's login page; the user logs in and closes it.
+    2. Reopen the same saved profile with the debug port, read the Pornhub session, check it opens the GIF page."""
+    exe = find_browser()
+    if not exe:
+        raise BrowserSessionError("NEED_FALLBACK")
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    status("Log in to Pornhub in the window that opened (Google login works), then close that window.")
+    proc = subprocess.Popen([exe, f"--user-data-dir={PROFILE_DIR}", "--no-first-run", "--no-default-browser-check",
+                             "--disable-background-mode", "https://www.pornhub.com/login"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.time() + 600
+    try:
+        while proc.poll() is None:
+            if cancelled():
+                raise BrowserSessionError("Cancelled.")
+            if time.time() > end:
+                raise BrowserSessionError("Timed out waiting for the login window to be closed.")
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+    time.sleep(2)                                   # let the browser release its profile
+    status("Checking the login...")
+    kw.setdefault("verify", _ph_verify)
+    try:
+        return capture_system("https://www.pornhub.com/gifs", "pornhub.com", "pornhub", status=lambda m: None,
+                              timeout=45, cancelled=cancelled, **kw)
+    except BrowserSessionError as ex:
+        if "Timed out" in str(ex):
+            raise BrowserSessionError("The login didn't take: Pornhub still treats this browser as a visitor. "
+                                      "Click Connect browser, log in, and close the window when you see your account.")
+        raise
+
+
 def capture_rule34(**kw):
     return capture("https://rule34.xxx/", "rule34.xxx", "rule34", **kw)

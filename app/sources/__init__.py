@@ -1,4 +1,4 @@
-SOURCES_VERSION = "2026.10.10.1"   # bump on any change to the shared scraper files
+SOURCES_VERSION = "2026.12.16.1"   # bump on any change to the shared scraper files
 
 from sources.reddit_source import RedditSource
 from sources.redgifs_source import RedgifsSource
@@ -22,6 +22,12 @@ from sources.coomer_source import CoomerSource
 from sources.fapello_source import FapelloSource
 from sources.pmvhaven_source import PmvHavenSource
 from sources.hypnotube_source import HypnoTubeSource
+from sources.gallery_sites import PornPicsSource, BabehubSource
+from sources.pictoa_source import PictoaSource
+from sources.elitebabes_source import EliteBabesSource
+from sources.porngif_source import PornGifSource
+from sources.pornhub_source import PornhubImagesSource, PornhubGifsSource
+from sources.luscious_source import LusciousSource
 
 SOURCE_CLASSES = [RedditSource, RedgifsSource, SoundgasmSource, FreesoundSource, EromeSource,
                   GelbooruSource, RealbooruSource, HypnohubSource,
@@ -30,7 +36,10 @@ SOURCE_CLASSES = [RedditSource, RedgifsSource, SoundgasmSource, FreesoundSource,
                   WallhavenSource, LemmySource,
                   SexComPicsSource, SexComGifsSource, HentaiFoundrySource,
                   KemonoSource, CoomerSource, FapelloSource,
-                  PmvHavenSource, HypnoTubeSource]
+                  PmvHavenSource, HypnoTubeSource,
+                  PornPicsSource, BabehubSource,
+                  PictoaSource, EliteBabesSource, PornGifSource, PornhubImagesSource, PornhubGifsSource,
+                  LusciousSource]
 SOURCE_BY_ID = {c.id: c for c in SOURCE_CLASSES}
 
 
@@ -38,9 +47,9 @@ SOURCE_BY_ID = {c.id: c for c in SOURCE_CLASSES}
 SOURCE_GROUPS = [
     ("Image boards", ["gelbooru", "realbooru", "hypnohub", "rule34", "safebooru", "tbib", "xbooru",
                       "e621", "danbooru", "yandere", "konachan", "derpibooru"]),
-    ("Video", ["pmvhaven", "hypnotube", "redgifs", "sexcom_gifs"]),
+    ("Video", ["pmvhaven", "hypnotube", "redgifs", "sexcom_gifs", "porngif", "pornhub_gifs"]),
     ("Image / mixed", ["reddit", "wallhaven", "hentaifoundry", "sexcom_pics", "kemono", "coomer", "fapello",
-                       "erome", "lemmy"]),
+                       "erome", "lemmy", "pornpics", "babehub", "pictoa", "elitebabes", "pornhub_images", "luscious"]),
     ("Audio", ["soundgasm", "freesound"]),
 ]
 
